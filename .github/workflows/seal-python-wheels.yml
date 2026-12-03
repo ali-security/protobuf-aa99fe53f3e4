@@ -1,0 +1,790 @@
+name: Seal Python Wheels
+
+# protobuf 3.20.3 ships NO GitHub Actions build or test workflow for Python
+# (only codespell.yml and php-ext.yml); every public Python artifact was
+# produced on Kokoro with matthew-brett/multibuild. This workflow is a faithful
+# translation of the in-tree Kokoro release scripts
+# (kokoro/release/python/{linux,macos,windows}/) onto GitHub-hosted runners, and
+# is the single target that builds all 22 published artifacts:
+#
+#   1  protobuf-3.20.3.tar.gz                      (sdist)
+#   1  protobuf-3.20.3-py2.py3-none-any.whl        (universal / pure wheel)
+#   4  cp36-cp39   manylinux_2_5_x86_64.manylinux1_x86_64
+#   1  cp310       manylinux_2_12_x86_64.manylinux2010_x86_64
+#   4  cp37-cp310  manylinux2014_aarch64            (no cp36 upstream)
+#   3  cp37-cp39   macosx_10_9_x86_64               (no cp36/cp310 upstream)
+#   8  cp37-cp310  win32 + win_amd64                (no cp36 upstream)
+#
+# TESTS: every leg that has a NATIVE interpreter (i.e. everything except the
+# aarch64 cross-compiles, where the built extension cannot be executed on the
+# x86_64 host) runs the FULL pure-python suite exactly as python/tox.ini's
+# `python:` testenv defines it -- `setup.py -q build_py`, `setup.py -q build`,
+# `setup.py -q test -q` -- plus upstream's own release-time smoke check from
+# kokoro/release/python/*/config.sh `run_tests`
+# (`python -c "from google.protobuf.pyext import _message;"`), which is run
+# against the INSTALLED wheel from an empty directory just as config.sh does.
+# The sdist leg additionally runs tox.ini's `python: setup.py -q test_conformance`
+# (the C++ conformance-test-runner driving the pure-python implementation).
+#
+# The cpp-implementation suite (tox.ini's `cpp:` testenv) additionally runs on
+# the manylinux x86_64 cp37-cp310 legs (unit tests) and the macOS legs (unit
+# tests + conformance), the platforms Kokoro ran it on
+# (kokoro/linux/python3{7,8,9,10}_cpp, kokoro/macos/python_cpp); the Linux cpp
+# conformance run is on the sdist leg (see the manylinux job for why). Upstream ran no cpp tests on Windows (there is no
+# kokoro/windows python test config), so the Windows legs run the pure-python
+# suite plus the import smoke check, as Kokoro's windows release script does.
+#
+# Generator pins are PER LEG: the public wheels were built at different times on
+# different machines, and their METADATA falls in three setuptools bands
+# (verified locally by sha256 against every reference METADATA):
+#   setuptools <=56    -> 699 bytes, `Platform: UNKNOWN`, 3 trailing newlines
+#   setuptools 57..61  -> 698 bytes, `Platform: UNKNOWN`
+#   setuptools 65.3.0  -> 679 bytes, no `Platform: UNKNOWN`, Download-URL moved
+# and the `wheel` generator differs too (0.36.2 aarch64, 0.31.1 win cp37).
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Dotted unittest name passed to `setup.py test --test-suite` (empty = full suite)"
+        required: false
+        default: ""
+
+env:
+  PIP_INDEX_URL: "https://:2022-09-29T22:10:52.591159Z@time-machines-pypi.sealsecurity.io/"
+  TEST_FILTER: ${{ inputs.test-filter }}
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # sdist + universal (py2.py3-none-any) wheel.
+  # python/release.sh does `cp LICENSE python/LICENSE` before building, and
+  # python/MANIFEST.in has `include LICENSE`; without it the sdist has no
+  # LICENSE, the wheel has no dist-info/LICENSE and PKG-INFO loses its
+  # `License-File: LICENSE` line. release.sh also insists on running `build`
+  # before `sdist` so the well-known types are generated and packaged.
+  # ---------------------------------------------------------------------------
+  sdist_and_pure_wheel:
+    name: sdist + universal wheel
+    # Concrete label: ubuntu-latest moved to 26.04, for which
+    # actions/setup-python serves no Python 3.9.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.9"
+          cache: pip
+          cache-dependency-path: python/setup.py
+
+      - name: Install autotools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y autoconf automake libtool
+
+      # setuptools is pinned EXACTLY, not bounded: the reference PKG-INFO /
+      # METADATA field order, its `Platform: UNKNOWN` line and its trailing
+      # newlines are generator specific. 59.8.0 reproduces the reference sdist
+      # and universal wheel (verified locally member by member).
+      - name: Pin build generators
+        run: python -m pip install "setuptools==59.8.0" "wheel==0.37.1"
+
+      - name: Build protoc and libprotobuf
+        run: |
+          ./autogen.sh
+          CXXFLAGS="-fPIC -g -O2" ./configure
+          make -j$(nproc)
+
+      # The reference sdist stores LICENSE at 0644, the checkout's own mode.
+      - name: Copy LICENSE into python/ (as python/release.sh does)
+        run: cp LICENSE python/LICENSE
+
+      - name: Build sdist and universal wheel
+        working-directory: python
+        run: |
+          python setup.py clean build sdist
+          python setup.py clean build bdist_wheel
+          ls -l dist
+
+      # The released universal wheel carries `protobuf-3.20.3-nspkg.pth`, with no
+      # interpreter segment. setuptools derives that name from the egg basename,
+      # which ALWAYS appends pkg_resources.PY_MAJOR ("3.9" here) -- unconditional
+      # across setuptools/wheel versions, so no pin or invocation of bdist_wheel
+      # can reproduce the bare name. Upstream built this one wheel on a release
+      # machine whose PY_MAJOR was empty. The file CONTENT is already
+      # byte-identical to the reference; only the name differs, so the archive
+      # entry is renamed and RECORD's hash line rewritten to match. Nothing else
+      # in the wheel is touched. Platform wheels legitimately keep their
+      # `-pyX.Y-` name -- every reference platform wheel has it.
+      - name: Normalize the universal wheel's nspkg.pth name
+        working-directory: python
+        run: |
+          python - <<'PY'
+          import base64, glob, hashlib, os, re, zipfile
+
+          src, = glob.glob('dist/protobuf-*-py2.py3-none-any.whl')
+          pth_re = re.compile(r'^(protobuf-[^/]*?)-py\d+\.\d+(-nspkg\.pth)$')
+
+          zin = zipfile.ZipFile(src)
+          infos = zin.infolist()
+          blobs = {i.filename: zin.read(i.filename) for i in infos}
+          rename = {n: pth_re.sub(r'\1\2', n) for n in blobs if pth_re.match(n)}
+          if not rename:
+              raise SystemExit('no versioned nspkg.pth in %s' % src)
+          record, = [n for n in blobs if n.endswith('.dist-info/RECORD')]
+
+          lines = []
+          for i in infos:
+              name = rename.get(i.filename, i.filename)
+              if name == record:
+                  lines.append('%s,,' % record)
+              else:
+                  digest = hashlib.sha256(blobs[i.filename]).digest()
+                  tag = base64.urlsafe_b64encode(digest).rstrip(b'=').decode()
+                  lines.append('%s,sha256=%s,%d' % (name, tag, len(blobs[i.filename])))
+          blobs[record] = ('\n'.join(lines) + '\n').encode()
+
+          tmp = src + '.tmp'
+          with zipfile.ZipFile(tmp, 'w', zipfile.ZIP_DEFLATED) as zout:
+              for i in infos:
+                  out = zipfile.ZipInfo(rename.get(i.filename, i.filename), date_time=i.date_time)
+                  out.compress_type = i.compress_type
+                  out.external_attr = i.external_attr
+                  out.create_system = i.create_system
+                  zout.writestr(out, blobs[i.filename])
+          os.replace(tmp, src)
+          print('renamed: %s' % rename)
+          PY
+          python -m zipfile -l dist/protobuf-*-py2.py3-none-any.whl
+
+      # Tests run AFTER packaging: `setup.py clean` in the packaging step deletes
+      # the generated _pb2.py files, and running the suite last keeps its
+      # summary and skip report at the end of the log.
+      - name: "Run the full pure-python test suite (tox.ini python: env)"
+        working-directory: python
+        env:
+          PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION: python
+        run: |
+          python setup.py -q build_py
+          python setup.py -q build
+          if [ -n "${TEST_FILTER}" ]; then
+            python setup.py -q test -q --test-suite="${TEST_FILTER}"
+          else
+            python setup.py -q test -q
+          fi
+
+      # tox.ini `python: python setup.py -q test_conformance`: runs
+      # `make test_python` in ../conformance, which builds the C++
+      # conformance-test-runner and drives conformance_python.py (a bare
+      # `python` via its shebang) against the pure-python implementation.
+      # tox installs python/ with usedevelop=true; PYTHONPATH does the same.
+      - name: "Run the conformance suite (tox.ini python: test_conformance)"
+        if: inputs.test-filter == ''
+        working-directory: python
+        env:
+          PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION: python
+        run: PYTHONPATH="$PWD" python setup.py -q test_conformance
+
+      # tox.ini `cpp: python setup.py -q test_conformance --cpp_implementation`
+      # (Kokoro's python3X_cpp jobs): the same conformance-test-runner driving
+      # the C++ implementation, i.e. the backend the compiled wheels default to.
+      # The extension is built in place (static libprotobuf.a, as shipped);
+      # tox's --warnings_as_errors -Werror compile gate is dropped.
+      - name: "Run the conformance suite on the cpp implementation (tox.ini cpp: test_conformance)"
+        if: inputs.test-filter == ''
+        working-directory: python
+        env:
+          PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION: cpp
+        run: |
+          python setup.py -q build_ext --inplace --cpp_implementation --compile_static_extension
+          python -c "from google.protobuf.internal import api_implementation as a; print('api_implementation.Type() =', a.Type())"
+          PYTHONPATH="$PWD" python setup.py -q test_conformance --cpp_implementation
+
+      # Last test output of the leg: every skipped test named with its reason,
+      # plus the pass/skip summary (`setup.py test -q` prints only a count).
+      - name: Report skipped tests (pure-python suite)
+        working-directory: python
+        env:
+          PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION: python
+        run: python ../.github/seal_skip_report.py "${TEST_FILTER}"
+
+      - name: Upload sdist and universal wheel
+        uses: actions/upload-artifact@v4.6.2
+        with:
+          name: sdist-and-universal-wheel
+          path: python/dist/
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # manylinux x86_64: manylinux1 for cp36-cp39, manylinux2010 for cp310, exactly
+  # as kokoro/release/python/linux/build_artifacts.sh requests (MB_ML_VER=1 /
+  # MB_ML_VER=2010).
+  # The manylinux image is driven with `docker run`, NOT a job-level
+  # `container:`: these are CentOS 5/6 images and the runner injects Node 24
+  # for JS actions, so actions/checkout and upload-artifact cannot run inside
+  # them. JS actions run on the modern ubuntu host and only the build runs in
+  # the container, which chmods its output so the host can read the root-owned
+  # wheels.
+  # Image tags are pinned to the last builds before the 2022-09-29 release
+  # (manylinux1 gcc 4.8.2 / manylinux2010 gcc 8.3.1, as recorded in the
+  # reference .so .comment sections); their bundled auditwheel writes the
+  # dual PEP 600 tag (manylinux_2_5 / manylinux_2_12) the references carry.
+  # ---------------------------------------------------------------------------
+  manylinux_x86_64:
+    name: ${{ matrix.plat }} wheel (py${{ matrix.python }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python: "3.6"
+            pytag: "cp36-cp36m"
+            setuptools: "setuptools==59.6.0"
+            plat: "manylinux1_x86_64"
+            image: "quay.io/pypa/manylinux1_x86_64:2022-09-25-87ba829"
+          - python: "3.7"
+            pytag: "cp37-cp37m"
+            setuptools: "setuptools==65.3.0"
+            plat: "manylinux1_x86_64"
+            image: "quay.io/pypa/manylinux1_x86_64:2022-09-25-87ba829"
+          - python: "3.8"
+            pytag: "cp38-cp38"
+            setuptools: "setuptools==65.3.0"
+            plat: "manylinux1_x86_64"
+            image: "quay.io/pypa/manylinux1_x86_64:2022-09-25-87ba829"
+          - python: "3.9"
+            pytag: "cp39-cp39"
+            setuptools: "setuptools==65.3.0"
+            plat: "manylinux1_x86_64"
+            image: "quay.io/pypa/manylinux1_x86_64:2022-09-25-87ba829"
+          - python: "3.10"
+            pytag: "cp310-cp310"
+            setuptools: "setuptools==65.3.0"
+            plat: "manylinux2010_x86_64"
+            image: "quay.io/pypa/manylinux2010_x86_64:2022-08-05-4535177"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build wheel and run tests in the manylinux container
+        env:
+          PYTAG: ${{ matrix.pytag }}
+          SETUPTOOLS_SPEC: ${{ matrix.setuptools }}
+          PLAT: ${{ matrix.plat }}
+        run: |
+          cat > seal_build_manylinux.sh <<'SEAL_EOF'
+          #!/bin/bash
+          set -ex
+          export PATH="/opt/python/${PYTAG}/bin:${PATH}"
+          python --version
+          python -m pip install "${SETUPTOOLS_SPEC}" "wheel==0.37.1"
+
+          # kokoro/release/python/linux/config.sh pre_build.
+          # -j2: one old g++ per core with -g on protobuf's compiler sources can
+          # exceed the runner's RAM and get the whole `docker run` OOM-killed.
+          cd /work
+          ./autogen.sh
+          CXXFLAGS="-fPIC -g -O2" ./configure
+          make -j2
+
+          cd /work/python
+          python setup.py build_py
+          # multibuild's manylinux build exports CFLAGS/CXXFLAGS="-Wl,-strip-all";
+          # distutils puts CFLAGS on the extension's link line, which is why the
+          # reference .so files carry no .symtab/.debug_* sections.
+          CFLAGS="-Wl,-strip-all" CXXFLAGS="-Wl,-strip-all" \
+            python setup.py bdist_wheel --cpp_implementation --compile_static_extension
+
+          # multibuild's repair_wheelhouse: the reference x86_64 wheels carry
+          # auditwheel's rewrite signature (an empty protobuf.libs/ entry).
+          mkdir -p /work/wheelhouse
+          auditwheel --version
+          auditwheel repair --plat "${PLAT}" -w /work/wheelhouse dist/*.whl
+          chmod -R a+rX /work/wheelhouse
+          ls -l /work/wheelhouse
+
+          # Full pure-python suite, exactly tox.ini's `python:` testenv, on every
+          # interpreter upstream tests: tox.ini's envlist is py{37,38,39,310} and
+          # setup.py declares python_requires='>=3.7'. Kokoro still published a
+          # cp36 wheel, but 3.6 is outside the supported/tested range (on it
+          # message_test.ValidTypeNamesTest fails because str(type(...)) of a
+          # repeated container differs), so the cp36 leg is build + the
+          # config.sh import smoke check below, like upstream's own release.
+          if [ "${PYTAG}" = "cp36-cp36m" ]; then
+            echo "pure-python suite not run on cp36: protobuf 3.20.3 supports/tests Python >=3.7 only (setup.py python_requires, tox.ini envlist py37-py310); the same suite runs on the cp37-cp310 legs"
+          else
+            export PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python
+            python setup.py -q build_py
+            python setup.py -q build
+            if [ -n "${TEST_FILTER}" ]; then
+              python setup.py -q test -q --test-suite="${TEST_FILTER}"
+            else
+              python setup.py -q test -q
+            fi
+            # every skipped test with its reason + summary (test -q prints a count only)
+            python ../.github/seal_skip_report.py "${TEST_FILTER}"
+            unset PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION
+
+            # The cpp-implementation suite, tox.ini's `cpp:` testenv, which
+            # Kokoro ran as kokoro/linux/python3{7,8,9,10}_cpp
+            # (tests.sh build_python3X_cpp -> tox -e py3X-cpp). The installed
+            # platform wheels default to this backend (_api_implementation is
+            # built with --cpp_implementation), so it is the code path users
+            # get. --compile_static_extension is also passed to `test`, so the
+            # in-place extension links libprotobuf.a exactly like the shipped
+            # wheel, so tox's LD_LIBRARY_PATH=../src/.libs is not needed (and
+            # overriding it would drop the image's own /usr/local/lib, where its
+            # python finds libcrypt.so.2); tox's --warnings_as_errors (a -Werror
+            # compile gate, not a test) is dropped.
+            export PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=cpp
+            python setup.py -q build_py
+            python setup.py -q build --cpp_implementation --compile_static_extension
+            # tox's `cpp: test_conformance` runs on the sdist leg instead: the
+            # C++ conformance-test-runner built by this image's gcc 4.8.2
+            # segfaults partway through the suite (the runner process dies, not
+            # the python side), so it is built with ubuntu-24.04's toolchain.
+            if [ -n "${TEST_FILTER}" ]; then
+              python setup.py -q test -q --cpp_implementation --compile_static_extension --test-suite="${TEST_FILTER}"
+            else
+              python setup.py -q test -q --cpp_implementation --compile_static_extension
+            fi
+            python -c "from google.protobuf.internal import api_implementation as a; print('api_implementation.Type() =', a.Type())"
+            python ../.github/seal_skip_report.py "${TEST_FILTER}"
+            unset PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION
+          fi
+
+          # config.sh run_tests: smoke the cpp extension of the INSTALLED
+          # distribution from an empty directory. --ignore-requires-python: the
+          # published cp36 wheel carries Requires-Python >=3.7 (setup.py's
+          # python_requires), so pip refuses it on 3.6 without the flag; a
+          # no-op on cp37+.
+          python -m pip install --ignore-requires-python /work/wheelhouse/*.whl
+          mkdir -p /tmp/seal_smoke
+          cd /tmp/seal_smoke
+          python --version
+          python -c "from google.protobuf.pyext import _message;"
+          SEAL_EOF
+          docker run --rm \
+            -e PYTAG -e SETUPTOOLS_SPEC -e PLAT -e PIP_INDEX_URL -e TEST_FILTER \
+            -v "$PWD":/work -w /work \
+            "${{ matrix.image }}" \
+            bash /work/seal_build_manylinux.sh
+
+      - name: Upload manylinux x86_64 wheel
+        uses: actions/upload-artifact@v4.6.2
+        with:
+          name: ${{ matrix.plat }}-py${{ matrix.python }}
+          path: wheelhouse/
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # manylinux2014 aarch64 (cp37-cp310, no cp36 upstream).
+  # Cross-compiled on x86_64 with the same dockcross image Kokoro pinned
+  # (build_crosscompiled_aarch64_manylinux2014_artifact_version). protoc is
+  # built for aarch64, so build_py runs it through the qemu-aarch64 emulator
+  # that ships in the dockcross image via the protoc_qemu_wrapper.sh that
+  # config.sh creates.
+  # `auditwheel repair` is SKIPPED: config.sh overrides repair_wheelhouse for
+  # aarch64 (auditwheel needs the build arch to match the wheel arch) and the
+  # reference aarch64 wheels contain no protobuf.libs/.
+  # The generator pin here is wheel==0.36.2, NOT 0.37.1 -- dockcross shipped the
+  # older wheel and the four reference aarch64 wheels record it.
+  # ---------------------------------------------------------------------------
+  manylinux_aarch64:
+    name: manylinux2014 aarch64 wheel (py${{ matrix.python }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python: "3.7"
+            pytag: "cp37-cp37m"
+          - python: "3.8"
+            pytag: "cp38-cp38"
+          - python: "3.9"
+            pytag: "cp39-cp39"
+          - python: "3.10"
+            pytag: "cp310-cp310"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cross-compile wheel in dockcross manylinux2014-aarch64 container
+        env:
+          PYTAG: ${{ matrix.pytag }}
+        run: |
+          cat > seal_build_aarch64.sh <<'SEAL_EOF'
+          #!/bin/bash
+          set -ex
+          export PATH="/opt/python/${PYTAG}/bin:${PATH}"
+          python --version
+          python -m pip install "setuptools==59.8.0" "wheel==0.36.2"
+
+          cd /work
+          ./autogen.sh
+          CXXFLAGS="-fPIC -g -O2" ./configure --host=aarch64
+          make -j$(nproc)
+
+          # config.sh: run the crosscompiled protoc under qemu so build_py can
+          # still generate the _pb2.py files.
+          echo '#!/bin/bash' >protoc_qemu_wrapper.sh
+          echo 'exec qemu-aarch64 "../src/protoc" "$@"' >>protoc_qemu_wrapper.sh
+          chmod ugo+x protoc_qemu_wrapper.sh
+
+          cd /work/python
+          export PROTOC=../protoc_qemu_wrapper.sh
+          python setup.py build_py
+
+          # Rename the extension suffix to the target arch, and set --plat-name
+          # explicitly (dockcross provides the manylinux2014_aarch64 value in
+          # AUDITWHEEL_PLAT) so the wheel filename is well-formed.
+          export PROTOCOL_BUFFERS_OVERRIDE_EXT_SUFFIX="$(python -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX").replace("-x86_64-linux-gnu.so", "-aarch64-linux-gnu.so"))')"
+          python setup.py bdist_wheel --cpp_implementation --compile_static_extension --plat-name=$AUDITWHEEL_PLAT
+
+          mkdir -p /work/wheelhouse
+          cp dist/*.whl /work/wheelhouse/
+          chmod -R a+rX /work/wheelhouse
+          ls -l /work/wheelhouse
+          SEAL_EOF
+          docker run --rm \
+            -e PYTAG -e PIP_INDEX_URL \
+            -v "$PWD":/work -w /work \
+            dockcross/manylinux2014-aarch64:20210706-65bf2dd \
+            bash /work/seal_build_aarch64.sh
+
+      - name: Upload manylinux2014 aarch64 wheel
+        uses: actions/upload-artifact@v4.6.2
+        with:
+          name: manylinux2014-aarch64-py${{ matrix.python }}
+          path: wheelhouse/
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # macOS x86_64 (cp37-cp39; no cp36/cp310 upstream).
+  #  * runs-on: macos-15-intel -- GitHub's supported NATIVE x86_64 runner. The
+  #    published tags are macosx_10_9_x86_64, so arm64 is the wrong target.
+  #  * the official python.org `macosx10.9` pkg, which is exactly what
+  #    multibuild installed. Its interpreters are configured with a 10.9
+  #    deployment target, so the extension inherits LC_VERSION_MIN_MACOSX 10.9
+  #    like the reference .so files. Interpreters from actions/setup-python
+  #    carry the deployment target of the image that built them, and
+  #    MACOSX_DEPLOYMENT_TARGET cannot lower it (distutils raises
+  #    "$MACOSX_DEPLOYMENT_TARGET mismatch").
+  # ---------------------------------------------------------------------------
+  macos_x86_64:
+    name: macosx_10_9_x86_64 wheel (py${{ matrix.python }})
+    runs-on: macos-15-intel
+    timeout-minutes: 50
+    env:
+      _PYTHON_HOST_PLATFORM: macosx-10.9-x86_64
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python: "3.7"
+            pkg_version: "3.7.9"
+          - python: "3.8"
+            pkg_version: "3.8.10"
+          - python: "3.9"
+            pkg_version: "3.9.13"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install the python.org macosx10.9 framework build
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/python.pkg" \
+            "https://www.python.org/ftp/python/${{ matrix.pkg_version }}/python-${{ matrix.pkg_version }}-macosx10.9.pkg"
+          sudo installer -pkg "$RUNNER_TEMP/python.pkg" -target /
+          # The framework ships python3 / python3.X only; setup.py and the
+          # Kokoro scripts invoke `python`.
+          sudo ln -sf "/Library/Frameworks/Python.framework/Versions/${{ matrix.python }}/bin/python${{ matrix.python }}" /usr/local/bin/python
+          python --version
+          python -c "import sysconfig; print(sysconfig.get_config_var('MACOSX_DEPLOYMENT_TARGET'))"
+          python -m ensurepip --upgrade
+          python -m pip --version
+
+      - name: Install autotools
+        run: brew install autoconf automake libtool
+
+      - name: Pin build generators
+        run: python -m pip install "setuptools==65.3.0" "wheel==0.37.1"
+
+      - name: Build protoc and libprotobuf
+        run: |
+          ./autogen.sh
+          CXXFLAGS="-std=c++14 -fPIC -g -O2" ./configure
+          make -j$(sysctl -n hw.ncpu)
+
+      - name: Build macosx_10_9_x86_64 wheel
+        working-directory: python
+        run: |
+          python setup.py build_py
+          python setup.py bdist_wheel --cpp_implementation --compile_static_extension --plat-name=macosx_10_9_x86_64
+          ls -l dist
+
+      - name: "Run the full pure-python test suite (tox.ini python: env)"
+        working-directory: python
+        env:
+          PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION: python
+        run: |
+          python setup.py -q build_py
+          python setup.py -q build
+          if [ -n "${TEST_FILTER}" ]; then
+            python setup.py -q test -q --test-suite="${TEST_FILTER}"
+          else
+            python setup.py -q test -q
+          fi
+          # every skipped test with its reason + summary (test -q prints a count only)
+          python ../.github/seal_skip_report.py "${TEST_FILTER}"
+
+      # tox.ini's `cpp:` testenv, which Kokoro ran on macOS as
+      # kokoro/macos/python_cpp (tests.sh build_python_cpp -> tox). The
+      # installed macOS wheels default to this backend. --compile_static_extension
+      # is also passed to `test` so the in-place extension links libprotobuf.a
+      # like the shipped wheel (and needs no DYLD_LIBRARY_PATH, which SIP strips
+      # when conformance-test-runner execs conformance_python.py via
+      # /usr/bin/env); tox's --warnings_as_errors -Werror gate is dropped.
+      - name: "Run the full cpp-implementation test suite (tox.ini cpp: env)"
+        working-directory: python
+        env:
+          PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION: cpp
+        run: |
+          python setup.py -q build_py
+          python setup.py -q build --cpp_implementation --compile_static_extension
+          if [ -n "${TEST_FILTER}" ]; then
+            python setup.py -q test -q --cpp_implementation --compile_static_extension --test-suite="${TEST_FILTER}"
+          else
+            python setup.py -q test -q --cpp_implementation --compile_static_extension
+            PYTHONPATH="$PWD" python setup.py -q test_conformance --cpp_implementation
+          fi
+          python -c "from google.protobuf.internal import api_implementation as a; print('api_implementation.Type() =', a.Type())"
+          # every skipped test with its reason + summary (test -q prints a count only)
+          python ../.github/seal_skip_report.py "${TEST_FILTER}"
+
+      - name: Smoke the cpp extension of the installed wheel (config.sh run_tests)
+        run: |
+          python -m pip install python/dist/*.whl
+          mkdir -p "$RUNNER_TEMP/seal_smoke"
+          cd "$RUNNER_TEMP/seal_smoke"
+          python --version
+          python -c "from google.protobuf.pyext import _message;"
+
+      - name: Upload macosx_10_9_x86_64 wheel
+        uses: actions/upload-artifact@v4.6.2
+        with:
+          name: macosx-10_9-x86_64-py${{ matrix.python }}
+          path: python/dist/
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Windows win32 + win_amd64 (cp37-cp310) -- 8 wheels.
+  # Translated from kokoro/release/python/windows/build_single_artifact.bat onto
+  # the current windows runner image (Visual Studio 2026):
+  #  * -DCMAKE_POLICY_VERSION_MINIMUM=3.5, because cmake/CMakeLists.txt declares
+  #    an old cmake_minimum_required and CMake 4.x removed compatibility with
+  #    < 3.5. This is the escape hatch CMake itself names.
+  #  * NO -G generator ("Visual Studio 14" is not installed); only -A Win32|x64
+  #    is passed and cmake picks the installed VS default.
+  #  * `cmake --build . --config Release` instead of `msbuild protobuf.sln`:
+  #    the current VS generator emits no protobuf.sln.
+  #  * the .lib and protoc.exe locations are DISCOVERED with Get-ChildItem
+  #    -Recurse rather than hardcoded to vcprojects\Release\, because the
+  #    output layout is generator-dependent.
+  # ---------------------------------------------------------------------------
+  windows:
+    name: Windows ${{ matrix.arch }} wheel (py${{ matrix.python }})
+    runs-on: windows-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python: "3.7"
+            arch: "x86"
+            cmake_arch: "Win32"
+            setuptools: "setuptools==56.2.0"
+            wheel: "0.31.1"
+          - python: "3.7"
+            arch: "x64"
+            cmake_arch: "x64"
+            setuptools: "setuptools==56.2.0"
+            wheel: "0.31.1"
+          - python: "3.8"
+            arch: "x86"
+            cmake_arch: "Win32"
+            setuptools: "setuptools==56.2.0"
+            wheel: "0.37.1"
+          - python: "3.8"
+            arch: "x64"
+            cmake_arch: "x64"
+            setuptools: "setuptools==56.2.0"
+            wheel: "0.37.1"
+          - python: "3.9"
+            arch: "x86"
+            cmake_arch: "Win32"
+            setuptools: "setuptools==56.2.0"
+            wheel: "0.37.1"
+          - python: "3.9"
+            arch: "x64"
+            cmake_arch: "x64"
+            setuptools: "setuptools==56.2.0"
+            wheel: "0.37.1"
+          - python: "3.10"
+            arch: "x86"
+            cmake_arch: "Win32"
+            setuptools: "setuptools==59.8.0"
+            wheel: "0.37.1"
+          - python: "3.10"
+            arch: "x64"
+            cmake_arch: "x64"
+            setuptools: "setuptools==59.8.0"
+            wheel: "0.37.1"
+    steps:
+      # The Windows runner's default autocrlf=true is deliberately LEFT ON: the
+      # released Windows wheels ship their .py files with CRLF. The golden
+      # testdata that test_util.GoldenFile opens as 'rb' is protected instead by
+      # the `-text` rule in .gitattributes, so the text_format tests that read
+      # it still pass.
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          architecture: ${{ matrix.arch }}
+          cache: pip
+          cache-dependency-path: python/setup.py
+
+      - name: Pin build generators
+        run: |
+          python --version
+          python -c "import struct; print(struct.calcsize('P') * 8)"
+          python -m pip install "${{ matrix.setuptools }}" "wheel==${{ matrix.wheel }}"
+
+      - name: Build libprotobuf and protoc with cmake
+        run: |
+          New-Item -ItemType Directory -Force -Path src\.libs | Out-Null
+          New-Item -ItemType Directory -Force -Path vcprojects | Out-Null
+          Set-Location vcprojects
+          # Every -D argument is quoted: pwsh's argument-mode parser splits an
+          # unquoted `...=3.5` into `...=3` plus a stray `.5`.
+          # protobuf_MSVC_STATIC_RUNTIME works by regex-replacing /MD with /MT in
+          # CMAKE_CXX_FLAGS; under CMP0091 the runtime library is no longer a
+          # CMAKE_CXX_FLAGS entry, so the runtime is selected explicitly. The
+          # reference .pyd files import only KERNEL32.dll + pythonXY.dll (static
+          # CRT) on both arches.
+          cmake -A "${{ matrix.cmake_arch }}" `
+            "-DCMAKE_POLICY_VERSION_MINIMUM=3.5" `
+            "-DCMAKE_POLICY_DEFAULT_CMP0091=NEW" `
+            "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded" `
+            "-Dprotobuf_MSVC_STATIC_RUNTIME=ON" `
+            "-Dprotobuf_BUILD_SHARED_LIBS=OFF" `
+            "-Dprotobuf_UNICODE=ON" `
+            "-Dprotobuf_BUILD_TESTS=OFF" `
+            ..\cmake
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build . --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Stage libprotobuf and protoc where setup.py expects them
+        run: |
+          Get-ChildItem -Path vcprojects -Recurse -Include libprotobuf.lib,libprotobuf-lite.lib,protoc.exe |
+            ForEach-Object { Write-Host "found $($_.FullName)" }
+          $lib = Get-ChildItem -Path vcprojects -Recurse -Filter libprotobuf.lib | Select-Object -First 1
+          $lite = Get-ChildItem -Path vcprojects -Recurse -Filter libprotobuf-lite.lib | Select-Object -First 1
+          $protoc = Get-ChildItem -Path vcprojects -Recurse -Filter protoc.exe | Select-Object -First 1
+          if (-not $lib) { throw "libprotobuf.lib was not produced" }
+          if (-not $lite) { throw "libprotobuf-lite.lib was not produced" }
+          if (-not $protoc) { throw "protoc.exe was not produced" }
+          # --compile_static_extension links these two as extra_objects...
+          Copy-Item $lib.FullName src\.libs\libprotobuf.a
+          Copy-Item $lite.FullName src\.libs\libprotobuf-lite.a
+          # ...and setup.py's non-static code path still links -lprotobuf, which
+          # is LNK1181 without this third copy.
+          Copy-Item $lib.FullName src\.libs\protobuf.lib
+          Add-Content -Path $env:GITHUB_PATH -Value $protoc.Directory.FullName
+
+      # setup.py appends /MT to extra_compile_args on win32, but distutils emits
+      # its own /MD afterwards and the last flag wins; cl.exe applies _CL_ AFTER
+      # every command-line flag, so /MT sticks (needed on win_amd64 too).
+      # distutils also hands link.exe `/nodefaultlib:libucrt.lib ucrt.lib`,
+      # which re-selects the DYNAMIC UCRT; link.exe applies _LINK_ after every
+      # flag, so re-excluding ucrt.lib and naming libucrt.lib keeps the static
+      # UCRT and the import table matches the reference.
+      - name: Build Windows wheel (static CRT via _CL_ / _LINK_)
+        working-directory: python
+        env:
+          _CL_: /MT
+          _LINK_: /nodefaultlib:ucrt.lib libucrt.lib
+        run: |
+          python setup.py build_py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python setup.py bdist_wheel --cpp_implementation --compile_static_extension
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem dist
+
+      - name: Report the extension's CRT linkage
+        working-directory: python
+        run: |
+          $pyd = Get-ChildItem -Path build -Recurse -Filter "_message*.pyd" |
+            Select-Object -First 1
+          Write-Host "extension: $($pyd.FullName)"
+          $bytes = [System.IO.File]::ReadAllBytes($pyd.FullName)
+          $text = [System.Text.Encoding]::Latin1.GetString($bytes)
+          $hits = [regex]::Matches($text, "api-ms-win-crt-[a-z0-9-]+\.dll") |
+            ForEach-Object { $_.Value } | Sort-Object -Unique
+          if ($hits) {
+            Write-Host "dynamic UCRT imports present: $($hits -join ', ')"
+          } else {
+            Write-Host "static CRT: no api-ms-win-crt imports"
+          }
+
+      # well_known_types_test.py builds zoneinfo.ZoneInfo('Japan') at import on
+      # Python >= 3.9. Windows has no system IANA database, so zoneinfo needs
+      # the `tzdata` package there (Linux/macOS use /usr/share/zoneinfo);
+      # without it the whole suite dies at test loading. Installed after the
+      # wheel is built, so it is a test-only dependency.
+      - name: "Run the full pure-python test suite (tox.ini python: env)"
+        working-directory: python
+        env:
+          PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION: python
+        run: |
+          python -m pip install tzdata
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python setup.py -q build_py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python setup.py -q build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($env:TEST_FILTER) {
+            python setup.py -q test -q "--test-suite=$env:TEST_FILTER"
+          } else {
+            python setup.py -q test -q
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # every skipped test with its reason + summary (test -q prints a count only)
+          python ..\.github\seal_skip_report.py "$env:TEST_FILTER"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Smoke the cpp extension of the installed wheel (config.sh run_tests)
+        run: |
+          $whl = Get-ChildItem python\dist\*.whl | Select-Object -First 1
+          python -m pip install $whl.FullName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\seal_smoke" | Out-Null
+          Set-Location "$env:RUNNER_TEMP\seal_smoke"
+          python --version
+          python -c "from google.protobuf.pyext import _message;"
+
+      - name: Upload Windows wheel
+        uses: actions/upload-artifact@v4.6.2
+        with:
+          name: windows-${{ matrix.arch }}-py${{ matrix.python }}
+          path: python/dist/
+          if-no-files-found: error

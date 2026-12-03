@@ -64,8 +64,11 @@ from google.protobuf import descriptor_pool
 from google.protobuf import message_factory
 from google.protobuf import text_format
 from google.protobuf.internal import api_implementation
+from google.protobuf.internal import decoder
 from google.protobuf.internal import encoder
+from google.protobuf.internal import message_set_extensions_pb2
 from google.protobuf.internal import more_extensions_pb2
+from google.protobuf.internal import more_messages_pb2
 from google.protobuf.internal import packed_field_test_pb2
 from google.protobuf.internal import test_util
 from google.protobuf.internal import test_proto3_optional_pb2
@@ -2539,8 +2542,6 @@ class PackedFieldTest(unittest.TestCase):
     self.assertEqual(golden_data, message.SerializeToString())
 
 
-@unittest.skipIf(api_implementation.Type() != 'cpp',
-                 'explicit tests of the C++ implementation')
 @testing_refleaks.TestCase
 class OversizeProtosTest(unittest.TestCase):
 
@@ -2584,9 +2585,21 @@ class OversizeProtosTest(unittest.TestCase):
     self.p.field.payload = 'c' * (1024 * 1024 * 64 + 1)
     self.p_serialized = self.p.SerializeToString()
 
+  def _RequirePythonRecursionLimit(self):
+    # The pure-python decoder has no nesting-depth limit (and no
+    # decoder.SetRecursionLimit) until the CVE-2025-4565 fix is applied; the
+    # C++ implementation has always enforced one. The limit is a module
+    # global, so it is restored for the tests that run after this one.
+    if not hasattr(decoder, 'SetRecursionLimit'):
+      self.skipTest('pure-python nesting-depth limit (decoder.SetRecursionLimit)'
+                    ' is added by the CVE-2025-4565 fix, absent from the'
+                    ' unpatched base')
+    self.addCleanup(decoder.SetRecursionLimit, decoder.DEFAULT_RECURSION_LIMIT)
+
   def testAssertOversizeProto(self):
-    from google.protobuf.pyext._message import SetAllowOversizeProtos
-    SetAllowOversizeProtos(False)
+    if api_implementation.Type() != 'python':
+      from google.protobuf.pyext._message import SetAllowOversizeProtos
+      SetAllowOversizeProtos(False)
     q = self.proto_cls()
     try:
       q.ParseFromString(self.p_serialized)
@@ -2594,11 +2607,64 @@ class OversizeProtosTest(unittest.TestCase):
       self.assertEqual(str(e), 'Error parsing message')
 
   def testSucceedOversizeProto(self):
-    from google.protobuf.pyext._message import SetAllowOversizeProtos
-    SetAllowOversizeProtos(True)
+    if api_implementation.Type() == 'python':
+      if hasattr(decoder, 'SetRecursionLimit'):
+        decoder.SetRecursionLimit(310)
+        self.addCleanup(decoder.SetRecursionLimit,
+                        decoder.DEFAULT_RECURSION_LIMIT)
+    else:
+      from google.protobuf.pyext._message import SetAllowOversizeProtos
+      SetAllowOversizeProtos(True)
     q = self.proto_cls()
     q.ParseFromString(self.p_serialized)
     self.assertEqual(self.p.field.payload, q.field.payload)
+
+  def testRecursionMap(self):
+    if api_implementation.Type() == 'python':
+      # pure python need a smaller depth limit to avoid test timeout
+      depth = 10
+      self._RequirePythonRecursionLimit()
+      decoder.SetRecursionLimit(depth * 2)
+    else:
+      depth = 50
+    msg = more_messages_pb2.TestRecursiveMapMessage()
+    sub = msg
+    for _ in range(depth):
+      sub.map_field[0].i = 123
+      sub = sub.map_field[0]
+    parsed_msg = more_messages_pb2.TestRecursiveMapMessage()
+    # message can be parsed with the max recursion depth
+    parsed_msg.ParseFromString(msg.SerializeToString())
+    # message can not be parsed with one more recursion
+    sub.map_field[0].i = 123
+    with self.assertRaises(message.DecodeError) as context:
+      parsed_msg.ParseFromString(msg.SerializeToString())
+    self.assertIn('Error parsing message', str(context.exception))
+
+  def testRecisionMessageSet(self):
+    if api_implementation.Type() == 'python':
+      self._RequirePythonRecursionLimit()
+    msg = message_set_extensions_pb2.TestMessageSet()
+    test_msg = message_set_extensions_pb2.TestMessageSetExtension1
+    ext = test_msg.message_set_extension
+    sub = msg
+    if api_implementation.Type() == 'cpp':
+      # TODO: message_set_extension was double counted for
+      # depth in c++. Should fix it to only count once.
+      depth = 33
+    else:
+      depth = 50
+    for _ in range(depth):
+      sub.Extensions[ext].i = 123
+      sub = sub.Extensions[ext].sub_msg
+    # message can be parsed with the max recursion depth
+    parsed_msg = message_set_extensions_pb2.TestMessageSet()
+    parsed_msg.ParseFromString(msg.SerializeToString())
+    # message can not be parsed when exceed max recursion depth
+    sub.Extensions[ext].i = 123
+    with self.assertRaises(message.DecodeError) as context:
+      msg.ParseFromString(msg.SerializeToString())
+    self.assertIn('Error parsing message', str(context.exception))
 
 
 if __name__ == '__main__':
